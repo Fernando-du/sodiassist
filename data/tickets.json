@@ -38,5 +38,25 @@
     "prioridad": "MEDIA",
     "estado": "ABIERTO",
     "descripcion": "Solicitud de devolución de pintura (Pedido 1004)."
+  },
+  {
+    "ticket_id": "TCK-105",
+    "fecha": "2026-12-05 00:24:16",
+    "cliente_id": "CLI-01",
+    "id_pedido": "1002",
+    "tipo_gestion": "REPROGRAMACIÓN",
+    "prioridad": "ALTA",
+    "estado": "ABIERTO",
+    "descripcion": "Pedido 1002 reprogramado prioritaria 24h"
+  },
+  {
+    "ticket_id": "TCK-106",
+    "fecha": "2026-12-05 00:24:56",
+    "cliente_id": "CLI-02",
+    "id_pedido": "1001",
+    "tipo_gestion": "DEVOLUCIÓN",
+    "prioridad": "MEDIA",
+    "estado": "ABIERTO",
+    "descripcion": "Solicitud de devolución del taladro del pedido 1001 fuera del plazo de devolución (15 días). Se ofrece alternativa de cambio o crédito en tienda."
   }
 ]

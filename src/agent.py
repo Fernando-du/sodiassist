@@ -4,18 +4,16 @@ from typing import Annotated, TypedDict, List
 from pydantic import BaseModel, Field
 
 from langchain_groq import ChatGroq
-from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from src.tools import ALL_TOOLS
 from src.memory import get_short_term_memory
+from src.observability import ObservabilityTracer
 
 
-# =====================================================================
-# 1. DEFINICIÓN DEL ESTADO DEL GRAFO Y ESQUEMA DE PLANIFICACIÓN
-# =====================================================================
 class PlanEjecucion(BaseModel):
     prioridad: str = Field(description="Prioridad del caso: ALTA, MEDIA o BAJA")
     objetivo: str = Field(description="Objetivo principal del usuario en esta interacción")
@@ -29,47 +27,43 @@ class AgentState(TypedDict):
     plan_actual: str
 
 
-# =====================================================================
-# 2. CONSTRUCCIÓN DEL GRAFO DE AGENTE (LANGGRAPH)
-# =====================================================================
 class SodiAssistGraphAgent:
     def __init__(self, model_name: str = "openai/gpt-oss-20b", min_intervalo_segundos: int = 15):
         api_key = os.getenv("GROQ_API_KEY")
         if not api_key:
             raise ValueError("Falta la variable de entorno GROQ_API_KEY.")
 
-        # Control automático de tasa (Rate Limit) entre turnos
         self.min_intervalo_segundos = min_intervalo_segundos
         self._ultima_llamada = 0.0
 
-        # LLM base para razonamiento y Tool Calling (con reintentos automáticos ante Rate Limit)
         self.llm = ChatGroq(
             model=model_name,
             api_key=api_key,
             temperature=0.1,
             max_retries=4,
-            request_timeout=30
+            request_timeout=30,
         )
         self.llm_with_tools = self.llm.bind_tools(ALL_TOOLS)
         self.planner_llm = self.llm.with_structured_output(PlanEjecucion)
 
         self.checkpointer = get_short_term_memory()
+        self.tracer = ObservabilityTracer()
         self.graph = self._build_graph()
 
-    def _esperar_cuota_tpm(self):
-        """Asegura una pausa automática entre llamadas para no exceder el límite TPM de Groq."""
+    def _esperar_cuota_tpm(self) -> float:
+        """Espera si hace falta para cuidar TPM y devuelve los segundos realmente dormidos."""
+        espera = 0.0
         if self._ultima_llamada > 0:
             transcurrido = time.time() - self._ultima_llamada
             restante = self.min_intervalo_segundos - transcurrido
             if restante > 0:
                 print(f"\n⏳ Control automático de cuota Groq: esperando {restante:.1f}s...")
                 time.sleep(restante)
+                espera = restante
         self._ultima_llamada = time.time()
+        return espera
 
     def _nodo_planificador(self, state: AgentState) -> dict:
-        """
-        IE5: Planifica la secuencia de tareas y asigna prioridad antes de ejecutar acciones.
-        """
         ultimo_mensaje = state["messages"][-1].content
         cliente_id = state.get("cliente_id", "ANONIMO")
 
@@ -98,9 +92,6 @@ Consulta del usuario: "{ultimo_mensaje}"
         return {"plan_actual": plan_texto}
 
     def _nodo_agente(self, state: AgentState) -> dict:
-        """
-        Nodo principal de razonamiento que decide qué herramientas llamar según el plan y el historial.
-        """
         cliente_id = state.get("cliente_id", "ANONIMO")
         plan_actual = state.get("plan_actual", "")
 
@@ -140,29 +131,69 @@ INSTRUCCIONES OPERATIVAS Y DE AUTONOMÍA:
             tools_condition,
             {
                 "tools": "herramientas",
-                END: END
-            }
+                END: END,
+            },
         )
         workflow.add_edge("herramientas", "agente")
 
         return workflow.compile(checkpointer=self.checkpointer)
 
     def conversar(self, mensaje: str, thread_id: str = "sesion_1", cliente_id: str = "CLI-01") -> dict:
-        """
-        Ejecuta un turno de conversación manteniendo la memoria de corto plazo en `thread_id`
-        y regulando automáticamente el tiempo entre peticiones.
-        """
-        self._esperar_cuota_tpm()
+        t_inicio = time.perf_counter()
+        espera_cuota = self._esperar_cuota_tpm()
         config = {"configurable": {"thread_id": thread_id}}
-        resultado = self.graph.invoke(
-            {
-                "messages": [HumanMessage(content=mensaje)],
-                "cliente_id": cliente_id
-            },
-            config=config
-        )
-        self._ultima_llamada = time.time()
-        return {
-            "plan": resultado.get("plan_actual", ""),
-            "respuesta": resultado["messages"][-1].content
-        }
+
+        try:
+            resultado = self.graph.invoke(
+                {
+                    "messages": [HumanMessage(content=mensaje)],
+                    "cliente_id": cliente_id,
+                },
+                config=config,
+            )
+            self._ultima_llamada = time.time()
+            latencia_total = time.perf_counter() - t_inicio
+
+            mensajes = resultado.get("messages", [])
+            tools_invocadas = [
+                getattr(m, "name", "tool")
+                for m in mensajes
+                if isinstance(m, ToolMessage)
+            ]
+            plan_actual = resultado.get("plan_actual", "")
+            respuesta_texto = mensajes[-1].content if mensajes else ""
+
+            self.tracer.registrar_turno(
+                thread_id=thread_id,
+                cliente_id=cliente_id,
+                mensaje_usuario=mensaje,
+                plan_texto=plan_actual,
+                respuesta_agente=respuesta_texto,
+                latencia_total_s=latencia_total,
+                espera_cuota_s=espera_cuota,
+                tools_invocadas=tools_invocadas,
+                hubo_error=False,
+            )
+
+            return {
+                "plan": plan_actual,
+                "respuesta": respuesta_texto,
+            }
+
+        except Exception as exc:
+            self._ultima_llamada = time.time()
+            latencia_total = time.perf_counter() - t_inicio
+            self.tracer.registrar_turno(
+                thread_id=thread_id,
+                cliente_id=cliente_id,
+                mensaje_usuario=mensaje,
+                plan_texto="",
+                respuesta_agente="",
+                latencia_total_s=latencia_total,
+                espera_cuota_s=espera_cuota,
+                tools_invocadas=[],
+                hubo_error=True,
+                detalle_error=str(exc),
+                resuelto_ok=False,
+            )
+            raise
