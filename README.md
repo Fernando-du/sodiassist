@@ -136,7 +136,7 @@ sodiassist/
 Ejecuta el script principal:
 
 ```bash
-python main_2.py
+python main_.py
 ```
 
 El sistema desplegará dos modos de operación:
